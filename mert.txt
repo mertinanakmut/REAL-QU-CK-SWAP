@@ -1,0 +1,177 @@
+
+-- ============================================================
+-- QUICK SWAP - TAM VERİTABANI ŞEMASI (V9 - SQL HATA DÜZELTİLDİ)
+-- ============================================================
+
+-- 1. UZANTILAR
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- 2. KULLANICILAR TABLOSU
+CREATE TABLE IF NOT EXISTS public.users (
+  id UUID REFERENCES auth.users NOT NULL PRIMARY KEY,
+  name TEXT,
+  username TEXT UNIQUE,
+  email TEXT UNIQUE,
+  role TEXT DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+  avatar_url TEXT,
+  balance DECIMAL(12,2) DEFAULT 0,
+  bio TEXT,
+  gender TEXT DEFAULT 'none',
+  birth_date TEXT,
+  total_sales INTEGER DEFAULT 0,
+  followers_count INTEGER DEFAULT 0,
+  join_date BIGINT DEFAULT (extract(epoch from now()) * 1000)::bigint
+);
+
+-- 3. İLANLAR TABLOSU
+CREATE TABLE IF NOT EXISTS public.listings (
+  id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT,
+  price DECIMAL(12,2) NOT NULL,
+  category TEXT NOT NULL,
+  sub_category TEXT,
+  brand TEXT,
+  condition TEXT CHECK (condition IN ('new', 'like_new', 'used', 'worn')),
+  type TEXT DEFAULT 'REGULAR' CHECK (type IN ('REGULAR', 'EMERGENCY')),
+  status TEXT DEFAULT 'PENDING_REVIEW' CHECK (status IN ('ACTIVE', 'PENDING_REVIEW', 'OFFER_MADE', 'SOLD', 'REJECTED')),
+  image_urls TEXT[] DEFAULT '{}',
+  seller_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+  visual_analysis JSONB,
+  boosted_until BIGINT,
+  offer_amount DECIMAL(12,2),
+  created_at BIGINT DEFAULT (extract(epoch from now()) * 1000)::bigint,
+  updated_at BIGINT DEFAULT (extract(epoch from now()) * 1000)::bigint
+);
+
+-- 4. SOHBET MESAJLARI TABLOSU
+CREATE TABLE IF NOT EXISTS public.chat_messages (
+  id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+  sender_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+  receiver_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+  listing_id UUID REFERENCES public.listings(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  timestamp BIGINT DEFAULT (extract(epoch from now()) * 1000)::bigint
+);
+
+-- 5. BİLDİRİMLER TABLOSU
+CREATE TABLE IF NOT EXISTS public.notifications (
+  id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+  user_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+  type TEXT CHECK (type IN ('SALE', 'MESSAGE', 'FAVORITE', 'SYSTEM')),
+  actor_id UUID REFERENCES public.users(id) ON DELETE SET NULL,
+  listing_id UUID REFERENCES public.listings(id) ON DELETE SET NULL,
+  data JSONB DEFAULT '{}',
+  is_read BOOLEAN DEFAULT FALSE,
+  created_at BIGINT DEFAULT (extract(epoch from now()) * 1000)::bigint
+);
+
+-- 6. SİPARİŞLER TABLOSU
+CREATE TABLE IF NOT EXISTS public.orders (
+  id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+  listing_id UUID REFERENCES public.listings(id) ON DELETE SET NULL,
+  buyer_id UUID REFERENCES public.users(id) ON DELETE SET NULL,
+  seller_id UUID REFERENCES public.users(id) ON DELETE SET NULL,
+  price DECIMAL(12,2) NOT NULL,
+  status TEXT DEFAULT 'PREPARING' CHECK (status IN ('PREPARING', 'SHIPPED', 'DELIVERED', 'CANCELLED')),
+  shipping_info JSONB DEFAULT '{}',
+  is_system_cancelled BOOLEAN DEFAULT FALSE,
+  created_at BIGINT DEFAULT (extract(epoch from now()) * 1000)::bigint
+);
+
+-- 7. FAVORİLER TABLOSU
+CREATE TABLE IF NOT EXISTS public.favorites (
+  id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+  user_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+  listing_id UUID REFERENCES public.listings(id) ON DELETE CASCADE,
+  created_at BIGINT DEFAULT (extract(epoch from now()) * 1000)::bigint,
+  UNIQUE(user_id, listing_id)
+);
+
+-- ============================================================
+-- GÜVENLİK (RLS) AYARLARI
+-- ============================================================
+ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.listings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chat_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.favorites ENABLE ROW LEVEL SECURITY;
+
+-- Politikalar (Eski olanları silip temiz kurulum yapar)
+DO $$ 
+BEGIN
+    DROP POLICY IF EXISTS "Herkes kullanıcıları görebilir" ON public.users;
+    DROP POLICY IF EXISTS "Kullanıcılar kendi profilini güncelleyebilir" ON public.users;
+    CREATE POLICY "Herkes kullanıcıları görebilir" ON public.users FOR SELECT USING (true);
+    CREATE POLICY "Kullanıcılar kendi profilini güncelleyebilir" ON public.users FOR UPDATE USING (auth.uid() = id);
+
+    DROP POLICY IF EXISTS "Aktif ilanlar herkese açık" ON public.listings;
+    CREATE POLICY "Aktif ilanlar herkese açık" ON public.listings FOR SELECT USING (status = 'ACTIVE' OR auth.uid() = seller_id);
+    
+    DROP POLICY IF EXISTS "Kullanıcılar ilan ekleyebilir" ON public.listings;
+    CREATE POLICY "Kullanıcılar ilan ekleyebilir" ON public.listings FOR INSERT WITH CHECK (auth.uid() = seller_id);
+
+    DROP POLICY IF EXISTS "Satıcı ilanını güncelleyebilir" ON public.listings;
+    CREATE POLICY "Satıcı ilanını güncelleyebilir" ON public.listings FOR UPDATE USING (auth.uid() = seller_id);
+
+    DROP POLICY IF EXISTS "Mesajları sadece taraflar görebilir" ON public.chat_messages;
+    CREATE POLICY "Mesajları sadece taraflar görebilir" ON public.chat_messages FOR SELECT USING (auth.uid() = sender_id OR auth.uid() = receiver_id);
+
+    DROP POLICY IF EXISTS "Mesaj gönderme" ON public.chat_messages;
+    CREATE POLICY "Mesaj gönderme" ON public.chat_messages FOR INSERT WITH CHECK (auth.uid() = sender_id);
+
+    DROP POLICY IF EXISTS "Bildirimleri sadece sahibi görebilir" ON public.notifications;
+    CREATE POLICY "Bildirimleri sadece sahibi görebilir" ON public.notifications FOR SELECT USING (auth.uid() = user_id);
+
+    DROP POLICY IF EXISTS "Favoriler kişiseldir" ON public.favorites;
+    CREATE POLICY "Favoriler kişiseldir" ON public.favorites FOR ALL USING (auth.uid() = user_id);
+END $$;
+
+-- ============================================================
+-- OTOMASYON (TRIGGER)
+-- ============================================================
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.users (id, name, email, avatar_url, username)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.email),
+    NEW.email,
+    'https://ui-avatars.com/api/?name=' || COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.email) || '&background=random',
+    SPLIT_PART(NEW.email, '@', 1)
+  )
+  ON CONFLICT (id) DO NOTHING;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+-- ============================================================
+-- REALTIME AYARLARI (GÜVENLİ YÖNTEM)
+-- ============================================================
+DO $$ 
+BEGIN
+    -- Publication yoksa oluştur
+    IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+        CREATE PUBLICATION supabase_realtime;
+    END IF;
+
+    -- Tabloları tek tek kontrol ederek ekle (IF NOT EXISTS desteklenmediği için)
+    IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND tablename = 'chat_messages') THEN
+        ALTER PUBLICATION supabase_realtime ADD TABLE chat_messages;
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND tablename = 'notifications') THEN
+        ALTER PUBLICATION supabase_realtime ADD TABLE notifications;
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND tablename = 'listings') THEN
+        ALTER PUBLICATION supabase_realtime ADD TABLE listings;
+    END IF;
+END $$;
